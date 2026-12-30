@@ -367,7 +367,7 @@ Start-Sleep 4
 $meshPid256 = SvcPid 'Mesh Agent'
 $staged256 = Join-Path $cdir 'complia-endpoint-service.exe.staged'
 Copy-Item (Join-Path $PSScriptRoot 'dummysvc-256.exe') $staged256 -Force
-$o256 = \ (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $staged256 2>\1 | Out-String
+$o256 = & (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $staged256 2>&1 | Out-String
 Write-Host "Update 2.5.6 trigger: $o256"
 $deadline = (Get-Date).AddSeconds(45)
 while ((Get-Date) -lt $deadline) {
@@ -383,7 +383,7 @@ Remove-Item ($cexe + '.pending_verify') -Force -ErrorAction SilentlyContinue
 $meshPid256b = SvcPid 'Mesh Agent'
 Set-Content 'C:\selfheal-test\running-version.txt' 'none'
 Copy-Item (Join-Path $PSScriptRoot 'brokensvc.exe') $staged256 -Force
-$oBad256 = \ (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $staged256 2>\1 | Out-String
+$oBad256 = & (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $staged256 2>&1 | Out-String
 Write-Host "Update broken-after-2.5.6 trigger: $oBad256"
 $deadline = (Get-Date).AddSeconds(75)
 while ((Get-Date) -lt $deadline) {
@@ -396,7 +396,7 @@ Check 'update-swap 2.5.6 (broken -> rollback)' 'Mesh Agent untouched during 2.5.
 # 15. Banner reaches a standard user and the Default profile (agent 2.5.6 banner code, commit 412d4a7)
 $bannerExe = Join-Path $PSScriptRoot 'banner\banner.test.exe'
 $env:COMPLIA_BANNER_ALLUSERS_CI = '1'
-$bOut = \ $bannerExe '-test.v' '-test.run' '^TestBannerReachesStandardUserAndDefaultProfile$' 2>\1 | Out-String
+$bOut = & $bannerExe '-test.v' '-test.run' '^TestBannerReachesStandardUserAndDefaultProfile$' 2>&1 | Out-String
 $bCode = $LASTEXITCODE
 Remove-Item Env:COMPLIA_BANNER_ALLUSERS_CI -ErrorAction SilentlyContinue
 Write-Host $bOut
