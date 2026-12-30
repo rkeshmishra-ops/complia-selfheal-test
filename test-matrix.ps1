@@ -413,6 +413,77 @@ $stdLeft = [bool](Get-LocalUser -Name 'CompliaBannerStd' -ErrorAction SilentlyCo
 Check 'banner all users' 'Temporary standard test user removed afterwards' (-not $stdLeft) "left=$stdLeft"
 if ($stdLeft) { net user CompliaBannerStd /delete | Out-Null }
 
+
+# 16. Rollback target must not be the buggy 2.5.4 binary
+$svcPathKg = ((Get-CimInstance Win32_Service -Filter "Name='CompliaEndpoint'").PathName -replace '^"([^"]+).*$','$1')
+Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+Copy-Item (Join-Path $PSScriptRoot 'complia-256.exe') $svcPathKg -Force
+Copy-Item (Join-Path $PSScriptRoot 'complia-254.exe') ($svcPathKg + '.prev') -Force
+Set-Content ($svcPathKg + '.pending_verify') 'pending'
+$stagedKg = $svcPathKg + '.staged'
+Copy-Item (Join-Path $PSScriptRoot 'complia-257.exe') $stagedKg -Force
+$stageOut = & (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $svcPathKg $stagedKg 2>&1 | Out-String
+Write-Host "known-good stage: $stageOut"
+$prevHash = (Get-FileHash ($svcPathKg + '.prev') -Algorithm SHA256).Hash.ToLower()
+$badHash = 'd5c08c26f677e61d7b1b73d0d983864efe15bddf1a289e20a0cb2fa4419e4ca0'
+$goodHash = '2340238438ff7f29e21b3389f49fbcbec9cacb875d392d1c885d120dc12c85b3'
+Check 'rollback known-good' 'Banned 2.5.4 .prev is replaced by known-good 2.5.6 before the next update' (($prevHash -eq $goodHash) -and ($prevHash -ne $badHash)) ("prev=$prevHash")
+
+# 17. Exact T66 one-liner scenarios
+$one = (Get-Content (Join-Path $PSScriptRoot 't66-oneliner.txt') -Raw).Trim()
+$ps51one = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+function Invoke-T66Line([string]$policy) {
+  $out = & $ps51one -NoProfile -ExecutionPolicy $policy -Command $one 2>&1 | Out-String
+  return @{ Out = $out; Code = $LASTEXITCODE }
+}
+function Heal-TaskPresent {
+  return [bool](Get-ScheduledTask -TaskName 'Complia Self-Heal' -ErrorAction SilentlyContinue)
+}
+
+$rA = Invoke-T66Line 'Restricted'
+Check 't66 one-liner' 'Exact T66 line runs under ExecutionPolicy Restricted' (($rA.Out -match 'OVERALL: PASS') -and (Heal-TaskPresent)) ("exit=$($rA.Code) task=$(Heal-TaskPresent)")
+
+Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+$rB = Invoke-T66Line 'Bypass'
+$stB = (Get-Service 'CompliaEndpoint' -ErrorAction SilentlyContinue).Status
+Check 't66 one-liner' 'Exact T66 line starts a stopped CompliaEndpoint service' (($stB -eq 'Running') -and (Heal-TaskPresent)) ("status=$stB exit=$($rB.Code)")
+
+$pf = 'C:\Program Files\Complia\Endpoint'
+New-Item -ItemType Directory -Force -Path $pf | Out-Null
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v1.exe') (Join-Path $pf 'complia-endpoint-service.exe') -Force
+Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+& sc.exe config CompliaEndpoint binPath= ('"' + (Join-Path $pf 'complia-endpoint-service.exe') + '"') | Out-Null
+$rC = Invoke-T66Line 'Bypass'
+$stC = (Get-Service 'CompliaEndpoint' -ErrorAction SilentlyContinue).Status
+$pathC = (Get-CimInstance Win32_Service -Filter "Name='CompliaEndpoint'").PathName
+Check 't66 one-liner' 'Exact T66 line repairs a stale install at C:\Program Files\Complia\Endpoint' (($stC -eq 'Running') -and ($pathC -like '*Program Files*') -and (Heal-TaskPresent)) ("status=$stC path=$pathC")
+
+$hostsPath2 = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+$hostsBackup2 = Get-Content -LiteralPath $hostsPath2 -Raw
+try {
+  Add-Content -LiteralPath $hostsPath2 -Value "`r`n0.0.0.0 complia-desktop.rkeshmishra.workers.dev`r`n" -Encoding Ascii
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+  $rD = Invoke-T66Line 'Bypass'
+  Check 't66 one-liner' 'Exact T66 line succeeds with workers.dev DNS blackholed via DoH' (($rD.Out -match 'OVERALL: PASS') -and (Heal-TaskPresent)) ("exit=$($rD.Code)")
+} finally {
+  Set-Content -LiteralPath $hostsPath2 -Value $hostsBackup2 -NoNewline -Encoding Ascii
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+
+$job = Start-Job -ScriptBlock {
+  param($line, $ps)
+  & $ps -NoProfile -ExecutionPolicy Bypass -Command $line
+} -ArgumentList $one, $ps51one
+Start-Sleep 2
+Stop-Job $job -ErrorAction SilentlyContinue
+Remove-Job $job -Force -ErrorAction SilentlyContinue
+$rE = Invoke-T66Line 'Bypass'
+$stE = (Get-Service 'CompliaEndpoint' -ErrorAction SilentlyContinue).Status
+Check 't66 one-liner' 'Exact T66 line recovers after an interrupted mid-run and leaves self-heal installed' (($rE.Out -match 'OVERALL: PASS') -and ($stE -eq 'Running') -and (Heal-TaskPresent)) ("status=$stE task=$(Heal-TaskPresent)")
+
 Write-Host '===== UPDATE RESTART LOG ====='
 Get-Content "$env:ProgramData\Complia\update-restart.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
 Write-Host '===== SELFHEAL LOG ====='

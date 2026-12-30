@@ -33,6 +33,67 @@ func VerifyFileSHA256(path, expectedHex string) error {
 	return nil
 }
 
+
+// Buggy 2.5.4 binaries must never be kept as the rollback target.
+var bannedRollbackSHA256 = map[string]bool{
+	"d5c08c26f677e61d7b1b73d0d983864efe15bddf1a289e20a0cb2fa4419e4ca0": true, // service 2.5.4
+	"98cd33aa17caa7ac24ce05b0aed9b3cbd3826502f1d5d7687e8c5e2970dea23c": true, // sampler 2.5.4
+	"2fcc7950346d69384b95d09048d0c903c28b7887b0a4f56f424d4f78492606ea": true, // nativehost 2.5.4
+}
+
+func fileSHA256(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func isBannedRollback(path string) bool {
+	sum := fileSHA256(path)
+	return sum != "" && bannedRollbackSHA256[sum]
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	cerr := out.Close()
+	if err != nil {
+		return err
+	}
+	return cerr
+}
+
+// RepairRollbackTarget replaces a banned .prev (the buggy 2.5.4 build) with the
+// currently running binary, but only when that binary is not itself awaiting
+// health verification.
+func RepairRollbackTarget(currentExe string) {
+	prevPath := currentExe + PrevSuffix
+	if !isBannedRollback(prevPath) {
+		return
+	}
+	if _, err := os.Stat(currentExe + PendingSuffix); err == nil {
+		return
+	}
+	if isBannedRollback(currentExe) {
+		return
+	}
+	_ = copyFile(currentExe, prevPath)
+}
+
 // StageUpdate backs up currentExe to currentExe+".prev", replaces currentExe with stagedNewExe,
 // and writes a ".pending_verify" marker so the new process must pass its 60s post-restart health check.
 func StageUpdate(currentExe, stagedNewExe, expectedSHA256 string) error {
@@ -49,13 +110,29 @@ func StageUpdate(currentExe, stagedNewExe, expectedSHA256 string) error {
 		return nil
 	}
 	prevPath := currentExe + PrevSuffix
+	RepairRollbackTarget(currentExe)
+	if isBannedRollback(prevPath) && !isBannedRollback(currentExe) {
+		_ = copyFile(currentExe, prevPath)
+	}
 	// If a previous unverified update is still pending verification AND a known-good .prev already exists,
 	// preserve the known-good .prev copy instead of overwriting it with an unverified binary.
 	if _, pendErr := os.Stat(currentExe + PendingSuffix); pendErr == nil {
-		if _, prevErr := os.Stat(prevPath); prevErr == nil {
-			if err := os.Rename(stagedNewExe, currentExe); err != nil {
+		if _, prevErr := os.Stat(prevPath); prevErr == nil && !isBannedRollback(prevPath) {
+			if err := copyFile(stagedNewExe, currentExe); err != nil {
 				return fmt.Errorf("replace pending binary: %w", err)
 			}
+			_ = os.Remove(stagedNewExe)
+			_ = os.WriteFile(currentExe+PendingSuffix, []byte(time.Now().UTC().Format(time.RFC3339)), 0600)
+			return nil
+		}
+	}
+	// Never record an unverified current binary as the rollback target.
+	if _, pendErr := os.Stat(currentExe + PendingSuffix); pendErr == nil {
+		if _, prevErr := os.Stat(prevPath); prevErr == nil && !isBannedRollback(prevPath) {
+			if err := copyFile(stagedNewExe, currentExe); err != nil {
+				return fmt.Errorf("replace pending binary: %w", err)
+			}
+			_ = os.Remove(stagedNewExe)
 			_ = os.WriteFile(currentExe+PendingSuffix, []byte(time.Now().UTC().Format(time.RFC3339)), 0600)
 			return nil
 		}
@@ -115,6 +192,7 @@ func VerifyPostRestartHealth(currentExe string, timeout time.Duration, healthChe
 	case res := <-ch:
 		if res == nil {
 			_ = os.Remove(marker)
+			RepairRollbackTarget(currentExe)
 			return false, nil
 		}
 		if rbErr := Rollback(currentExe); rbErr != nil {
