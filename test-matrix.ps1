@@ -13,7 +13,7 @@ Write-Host ("OS: " + (Get-CimInstance Win32_OperatingSystem).Caption + " " + (Ge
 Write-Host ("PS: " + (& $ps51 -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))
 
 # 0. Verify live hash-pinned download from complia-desktop worker
-$expectedHash = 'b518b442deae09051e1275d9459dda36bf5da5f5f9c9167e539633a58d84c4fb'.ToUpperInvariant()
+$expectedHash = '3817819e58f7d8a03e3767a8814668dfb0c0404aa9f744a698e0495a511eac7e'.ToUpperInvariant()
 $liveUrl = 'https://complia-desktop.rkeshmishra.workers.dev/v1/scripts/selfheal.ps1'
 $setup = Join-Path $work 'Complia-SelfHeal.ps1'
 try {
@@ -284,7 +284,7 @@ Check 'D: install path' 'Update-swap succeeds on D:\Complia\Endpoint\bin' (((Svc
 
 
 # 13. ExecutionPolicy Restricted and AllSigned (exact T66 one-liner execution via -ExecutionPolicy Bypass)
-$epSha = 'B518B442DEAE09051E1275D9459DDA36BF5DA5F5F9C9167E539633A58D84C4FB'
+$epSha = '3817819E58F7D8A03E3767A8814668DFB0C0404AA9F744A698E0495A511EAC7E'
 foreach ($epMode in @('Restricted', 'AllSigned')) {
   $epTmp = Join-Path $env:TEMP ("Complia-SelfHeal-" + $epMode + ".ps1")
   Remove-Item $epTmp -Force -ErrorAction SilentlyContinue
