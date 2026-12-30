@@ -1,0 +1,33 @@
+name: Real Windows Self-Heal & Updater Matrix
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Build test service and real updater harness
+        shell: pwsh
+        run: |
+          cd testsvc
+          go mod tidy
+          go build -ldflags "-X main.ver=v1" -o ../dummysvc-v1.exe ./cmd/dummysvc
+          go build -ldflags "-X main.ver=v2" -o ../dummysvc-v2.exe ./cmd/dummysvc
+          go build -o ../brokensvc.exe ./cmd/brokensvc
+          go build -o ../updatetest.exe ./cmd/updatetest
+      - name: Run full test matrix in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\test-matrix.ps1

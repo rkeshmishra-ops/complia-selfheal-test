@@ -1,0 +1,294 @@
+# Real Windows test matrix for Complia-SelfHeal.ps1 and agent updater (runs under Windows PowerShell 5.1)
+$ErrorActionPreference = 'Continue'
+$results = New-Object System.Collections.ArrayList
+function Check([string]$case, [string]$what, [bool]$ok, [string]$detail = '') {
+  [void]$results.Add([pscustomobject]@{ Case = $case; Check = $what; Result = $(if ($ok) { 'PASS' } else { 'FAIL' }); Detail = $detail })
+  Write-Host ("[{0}] {1} :: {2} {3}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $case, $what, $detail)
+}
+
+$ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$work = 'C:\selfheal-test'
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+Write-Host ("OS: " + (Get-CimInstance Win32_OperatingSystem).Caption + " " + (Get-CimInstance Win32_OperatingSystem).Version)
+Write-Host ("PS: " + (& $ps51 -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))
+
+# 0. Verify live hash-pinned download from complia-desktop worker
+$expectedHash = '68e6b5ac7e53be31f178802240a60564cba51cbb5fcad5c2a7320188bcdc87da'.ToUpperInvariant()
+$liveUrl = 'https://complia-desktop.rkeshmishra.workers.dev/v1/scripts/selfheal.ps1'
+$setup = Join-Path $work 'Complia-SelfHeal.ps1'
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  Invoke-WebRequest -UseBasicParsing -Uri $liveUrl -OutFile $setup -TimeoutSec 30 -ErrorAction Stop
+  $gotHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToUpperInvariant()
+  Check 'live download' 'Worker serves Complia-SelfHeal.ps1 with matching SHA-256' ($gotHash -eq $expectedHash) "got=$gotHash"
+} catch {
+  Check 'live download' 'Worker serves Complia-SelfHeal.ps1 with matching SHA-256' $false $_.Exception.Message
+  Copy-Item (Join-Path $PSScriptRoot 'Complia-SelfHeal.ps1') $setup -Force
+}
+
+# 0b. Parse check under PS 5.1
+$perr = & $ps51 -NoProfile -Command "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$setup', [ref]$null, [ref]$e); $e.Count"
+Check 'powershell 5.1' 'Parses in Windows PowerShell 5.1 with 0 errors' ([int]$perr -eq 0) "errors=$perr"
+
+# Fake Hub returning last_heartbeat_at + server_time on /v1/policy
+$mock = @'
+$l = New-Object Net.HttpListener
+$l.Prefixes.Add('http://127.0.0.1:18080/')
+$l.Start()
+while ($l.IsListening) {
+  $c = $l.GetContext()
+  $age = 1
+  $f = 'C:\selfheal-test\hb-age.txt'
+  if (Test-Path $f) { $age = [int](Get-Content $f) }
+  $hb = [DateTime]::UtcNow.AddMinutes(-$age).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+  $body = '{"ok":true,"last_heartbeat_at":"' + $hb + '","server_time":"' + [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') + '"}'
+  $b = [Text.Encoding]::UTF8.GetBytes($body)
+  $c.Response.ContentType = 'application/json'
+  $c.Response.OutputStream.Write($b, 0, $b.Length)
+  $c.Response.Close()
+}
+'@
+Set-Content -Path (Join-Path $work 'mock.ps1') -Value $mock
+Start-Process $ps51 -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $work 'mock.ps1') -WindowStyle Hidden
+Start-Sleep 2
+[Environment]::SetEnvironmentVariable('COMPLIA_SELFHEAL_API', 'http://127.0.0.1:18080', 'Machine')
+$env:COMPLIA_SELFHEAL_API = 'http://127.0.0.1:18080'
+Set-Content C:\selfheal-test\hb-age.txt '1'
+
+# Install services in C:\Program Files (with spaces, matching T66)
+$cdir = 'C:\Program Files\Complia\Endpoint'
+$mdir = 'C:\Program Files\Mesh Agent'
+New-Item -ItemType Directory -Force -Path $cdir, $mdir | Out-Null
+$cexe = Join-Path $cdir 'complia-endpoint-service.exe'
+$mexe = Join-Path $mdir 'MeshAgent.exe'
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v1.exe') $cexe -Force
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v1.exe') $mexe -Force
+Set-Content (Join-Path $cdir 'complia-endpoint-sampler.exe') 'sampler'
+Set-Content (Join-Path $cdir 'complia-endpoint-nativehost.exe') 'nativehost'
+$data = Join-Path $env:ProgramData 'Complia\Endpoint'
+New-Item -ItemType Directory -Force -Path $data | Out-Null
+Set-Content (Join-Path $data 'state.json') '{"device_id":"dev_test","token":"test-token"}'
+Set-Content (Join-Path $data 'keep-me.txt') 'important'
+$bin1 = '"' + $cexe + '" --data-dir "' + $data + '"'
+New-Service -Name 'CompliaEndpoint' -BinaryPathName $bin1 -DisplayName 'Complia Endpoint Service' -StartupType Automatic | Out-Null
+New-Service -Name 'Mesh Agent' -BinaryPathName ('"' + $mexe + '" MeshAgent') -StartupType Automatic | Out-Null
+Start-Service 'CompliaEndpoint'; Start-Service 'Mesh Agent'
+Start-Sleep 2
+
+function Run-Setup { $o = & $ps51 -NoProfile -ExecutionPolicy Bypass -File $setup 2>&1 | Out-String; $code = $LASTEXITCODE; return @{ Out = $o; Code = $code } }
+function Svc([string]$n) { return Get-Service -Name $n }
+function SvcPid([string]$n) { return (Get-CimInstance Win32_Service -Filter "Name='$n'").ProcessId }
+function StartMode([string]$n) { return (Get-CimInstance Win32_Service -Filter "Name='$n'").StartMode + '/' + (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$n").DelayedAutostart }
+function FailureCfg([string]$n) { return (& sc.exe qfailure $n | Out-String) }
+
+# 1. Fresh run
+$r = Run-Setup
+Write-Host $r.Out
+Check 'fresh run' 'Setup exit code 0 (overall PASS)' ($r.Code -eq 0) "exit=$($r.Code)"
+Check 'fresh run' 'Summary printed OVERALL: PASS' ($r.Out -match 'OVERALL: PASS')
+Check 'fresh run' 'CompliaEndpoint delayed auto' ((StartMode 'CompliaEndpoint') -eq 'Auto/1') (StartMode 'CompliaEndpoint')
+Check 'fresh run' 'Mesh Agent delayed auto' ((StartMode 'Mesh Agent') -eq 'Auto/1') (StartMode 'Mesh Agent')
+$fq = FailureCfg 'CompliaEndpoint'
+Check 'fresh run' 'CompliaEndpoint recovery restarts 3 times, reset 1 day' (($fq -match 'RESTART') -and (([regex]::Matches($fq, 'RESTART')).Count -ge 3) -and ($fq -match '86400')) ''
+$t = Get-ScheduledTask -TaskName 'Complia Self-Heal' -ErrorAction SilentlyContinue
+$kinds = @($t.Triggers | ForEach-Object { $_.CimClass.CimClassName })
+Check 'fresh run' 'Task registered as SYSTEM' ($t -and $t.Principal.UserId -match 'SYSTEM|S-1-5-18') ([string]$t.Principal.UserId)
+Check 'fresh run' 'Task has BootTrigger (PT1M), TimeTrigger (PT5M), EventTrigger (10000)' (($kinds -contains 'MSFT_TaskBootTrigger') -and ($kinds -contains 'MSFT_TaskTimeTrigger') -and ($kinds -contains 'MSFT_TaskEventTrigger')) ($kinds -join ',')
+$boot = $t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }
+$tt = $t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger' }
+$et = $t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskEventTrigger' }
+Check 'fresh run' 'Trigger intervals exact (PT1M / PT5M / 10000)' (($boot.Delay -eq 'PT1M') -and ($tt.Repetition.Interval -eq 'PT5M') -and ($et.Subscription -match 'EventID=10000')) ''
+Check 'fresh run' 'Script stored in ProgramData' (Test-Path "$env:ProgramData\Complia\SelfHeal\Complia-SelfHeal.ps1")
+
+# 2. Re-run (idempotency)
+$r2 = Run-Setup
+Check 're-run' 'Second run exit 0 and idempotent' (($r2.Code -eq 0) -and (@(Get-ScheduledTask -TaskName 'Complia Self-Heal').Count -eq 1)) "exit=$($r2.Code)"
+Check 're-run' 'Existing data untouched' ((Get-Content (Join-Path $data 'keep-me.txt')) -eq 'important')
+
+$stored = "$env:ProgramData\Complia\SelfHeal\Complia-SelfHeal.ps1"
+function Run-Monitor { & $ps51 -NoProfile -ExecutionPolicy Bypass -File $stored -Monitor 2>&1 | Out-String }
+
+# 3. Service killed (hard crash -> SCM recovery)
+$oldPid = SvcPid 'CompliaEndpoint'
+Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+Start-Sleep 9
+$newPid = SvcPid 'CompliaEndpoint'
+Check 'service killed' 'SCM recovery automatically restarted killed CompliaEndpoint' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ($newPid -ne $oldPid) -and ($newPid -gt 0)) "pid $oldPid -> $newPid"
+
+# 4. Service stopped cleanly (the update case: sc stop exit 0 -> SCM recovery does NOT fire -> Monitor restarts it)
+& sc.exe stop CompliaEndpoint | Out-Null
+Start-Sleep 7
+$stoppedAfterClean = (Svc 'CompliaEndpoint').Status -eq 'Stopped'
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$null = Run-Monitor
+Start-Sleep 3
+Check 'service stopped cleanly' 'Clean stop stayed Stopped until Monitor restarted it' ($stoppedAfterClean -and ((Svc 'CompliaEndpoint').Status -eq 'Running')) ("wasStopped=$stoppedAfterClean now=" + (Svc 'CompliaEndpoint').Status)
+
+# 5. Both services stopped
+Stop-Service 'CompliaEndpoint' -Force; Stop-Service 'Mesh Agent' -Force
+Start-Sleep 2
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$null = Run-Monitor
+Start-Sleep 3
+Check 'both services stopped' 'Both CompliaEndpoint and Mesh Agent restarted' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ((Svc 'Mesh Agent').Status -eq 'Running')) ("complia=" + (Svc 'CompliaEndpoint').Status + " mesh=" + (Svc 'Mesh Agent').Status)
+
+# 6. Full update-swap path (healthy v2 binary using real Go updater.StageUpdate + TriggerServiceRestart)
+$meshPidBefore = SvcPid 'Mesh Agent'
+$stagedV2 = Join-Path $cdir 'complia-endpoint-service.exe.staged'
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v2.exe') $stagedV2 -Force
+$uOut = & (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $stagedV2 2>&1 | Out-String
+Write-Host "Update v2 trigger: $uOut"
+$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep 2
+  $rv = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
+  if ($rv -eq 'v2' -and (Svc 'CompliaEndpoint').Status -eq 'Running') { break }
+}
+$rvNow = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
+$meshPidAfter = SvcPid 'Mesh Agent'
+Check 'update-swap (healthy)' 'Service restarted onto v2 binary and stayed Running' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ($rvNow -eq 'v2') -and (Test-Path ($cexe + '.prev'))) "ver=$rvNow status=$((Svc 'CompliaEndpoint').Status)"
+Check 'update-swap (healthy)' 'Mesh Agent untouched during update (same PID)' ($meshPidBefore -eq $meshPidAfter) "meshPid $meshPidBefore -> $meshPidAfter"
+# Clear pending_verify so v2 becomes known-good before rollback test
+Remove-Item ($cexe + '.pending_verify') -Force -ErrorAction SilentlyContinue
+
+# 7. Full update-swap path (broken binary -> automatic rollback to .prev!)
+$meshPidBefore2 = SvcPid 'Mesh Agent'
+Set-Content 'C:\selfheal-test\running-version.txt' 'none'
+$stagedBad = Join-Path $cdir 'complia-endpoint-service.exe.staged'
+Copy-Item (Join-Path $PSScriptRoot 'brokensvc.exe') $stagedBad -Force
+$uBadOut = & (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $stagedBad 2>&1 | Out-String
+Write-Host "Update broken trigger: $uBadOut"
+$deadline = (Get-Date).AddSeconds(75)
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep 3
+  $rv = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
+  if ($rv -eq 'v2' -and (Svc 'CompliaEndpoint').Status -eq 'Running' -and (-not (Test-Path ($cexe + '.pending_verify')))) { break }
+}
+$rvRb = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
+$meshPidAfter2 = SvcPid 'Mesh Agent'
+Check 'update-swap (broken -> rollback)' 'Auto-rolled back to .prev (v2) and Running' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ($rvRb -eq 'v2') -and (-not (Test-Path ($cexe + '.pending_verify')))) "ver=$rvRb status=$((Svc 'CompliaEndpoint').Status)"
+Check 'update-swap (broken -> rollback)' 'Mesh Agent still untouched during rollback' ($meshPidBefore2 -eq $meshPidAfter2) "meshPid $meshPidBefore2 -> $meshPidAfter2"
+
+# 7b. Self-heal monitor rollback when service is stopped with broken .pending_verify
+Stop-Service 'CompliaEndpoint' -Force
+Copy-Item $cexe ($cexe + '.prev') -Force
+Copy-Item (Join-Path $PSScriptRoot 'brokensvc.exe') $cexe -Force
+Set-Content ($cexe + '.pending_verify') '2026-12-30T00:00:00Z'
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$null = Run-Monitor
+Start-Sleep 4
+Check 'selfheal rollback' 'Complia-SelfHeal Monitor rolled back broken pending binary' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and (-not (Test-Path ($cexe + '.pending_verify')))) ("status=" + (Svc 'CompliaEndpoint').Status)
+
+# 8. Stale heartbeat via /v1/policy -> Monitor restarts stuck agent; fresh heartbeat -> left alone
+$env:COMPLIA_SELFHEAL_MIN_UPTIME_MIN = '0'
+Set-Content C:\selfheal-test\hb-age.txt '25'
+$before = SvcPid 'CompliaEndpoint'
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$null = Run-Monitor
+Start-Sleep 4
+$after = SvcPid 'CompliaEndpoint'
+Check 'stale heartbeat' 'Running service restarted when /v1/policy heartbeat > 10 min old' (($after -ne $before) -and ((Svc 'CompliaEndpoint').Status -eq 'Running')) "pid $before -> $after"
+Set-Content C:\selfheal-test\hb-age.txt '1'
+$before2 = SvcPid 'CompliaEndpoint'
+$null = Run-Monitor
+Start-Sleep 2
+$after2 = SvcPid 'CompliaEndpoint'
+Check 'fresh heartbeat' 'Healthy service left alone when heartbeat fresh' ($after2 -eq $before2) "pid $before2 -> $after2"
+Remove-Item Env:COMPLIA_SELFHEAL_MIN_UPTIME_MIN -ErrorAction SilentlyContinue
+
+# 9. Network adapter disabled and re-enabled
+$ad = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+Stop-Service 'Mesh Agent' -Force
+$netDetail = 'no adapter'
+if ($ad) {
+  try {
+    Disable-NetAdapter -Name $ad.Name -Confirm:$false
+    Start-Sleep 4
+    $null = Run-Monitor
+  } finally {
+    Enable-NetAdapter -Name $ad.Name -Confirm:$false
+  }
+  $deadline = (Get-Date).AddSeconds(90)
+  while ((Get-Date) -lt $deadline -and -not (Test-Connection 1.1.1.1 -Count 1 -Quiet -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
+  Start-Sleep 4
+  Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+  $null = Run-Monitor
+  $netDetail = $ad.Name
+}
+Start-Sleep 3
+Check 'network disabled/re-enabled' 'Mesh Agent & CompliaEndpoint running after network returns' (((Svc 'Mesh Agent').Status -eq 'Running') -and ((Svc 'CompliaEndpoint').Status -eq 'Running')) $netDetail
+
+# 10. Scheduled-task boot trigger (schtasks /run + trigger verification)
+Stop-Service 'CompliaEndpoint' -Force; Stop-Service 'Mesh Agent' -Force
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+schtasks /run /tn "Complia Self-Heal" | Out-String | Write-Host
+Start-Sleep 18
+$ti = Get-ScheduledTaskInfo -TaskName 'Complia Self-Heal'
+Check 'scheduled-task trigger' 'schtasks /run started both services (LastTaskResult 0)' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ((Svc 'Mesh Agent').Status -eq 'Running') -and ($ti.LastTaskResult -eq 0)) ("complia=" + (Svc 'CompliaEndpoint').Status + " mesh=" + (Svc 'Mesh Agent').Status + " last=" + $ti.LastTaskResult)
+
+# 11. Binaries missing (service exe from .prev, sampler from hash-verified repair cache, MeshAgent from .prev)
+Stop-Service 'CompliaEndpoint' -Force
+Copy-Item $cexe ($cexe + '.prev') -Force
+Remove-Item $cexe -Force
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$null = Run-Monitor
+Start-Sleep 3
+Check 'binaries missing' 'Service exe restored from .prev and Running' ((Test-Path $cexe) -and ((Svc 'CompliaEndpoint').Status -eq 'Running'))
+$samp = Join-Path $cdir 'complia-endpoint-sampler.exe'
+$rd = "$env:ProgramData\Complia\SelfHeal\repair"
+Copy-Item $samp (Join-Path $rd 'complia-endpoint-sampler.exe') -Force
+Set-Content (Join-Path $rd 'complia-endpoint-sampler.exe.sha256') ((Get-FileHash $samp).Hash)
+Remove-Item $samp -Force
+$null = Run-Monitor
+Check 'binaries missing' 'Sampler restored from hash-verified repair cache' (Test-Path $samp)
+Stop-Service 'Mesh Agent' -Force
+Copy-Item $mexe ($mexe + '.prev') -Force
+Remove-Item $mexe -Force
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$null = Run-Monitor
+Start-Sleep 3
+Check 'binaries missing' 'MeshAgent.exe restored from .prev and Running' ((Test-Path $mexe) -and ((Svc 'Mesh Agent').Status -eq 'Running'))
+
+# 12. Install on a D: path (Gorakhnath layout: D:\Complia\Endpoint\bin)
+if (-not (Test-Path 'D:\')) {
+  New-Item -ItemType Directory -Force -Path 'C:\selfheal-d' | Out-Null
+  & subst D: C:\selfheal-d
+}
+$ddir = 'D:\Complia\Endpoint\bin'
+$ddata = 'D:\Complia\Data'
+New-Item -ItemType Directory -Force -Path $ddir, $ddata | Out-Null
+$dexe = Join-Path $ddir 'complia-endpoint-service.exe'
+Stop-Service 'CompliaEndpoint' -Force
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v1.exe') $dexe -Force
+Set-Content (Join-Path $ddir 'complia-endpoint-sampler.exe') 'sampler'
+Set-Content (Join-Path $ddir 'complia-endpoint-nativehost.exe') 'nativehost'
+Set-Content (Join-Path $ddata 'state.json') '{"device_id":"dev_d","token":"test-token"}'
+& sc.exe config CompliaEndpoint binPath= ('"' + $dexe + '" --data-dir "' + $ddata + '"') | Out-Null
+Remove-Item "$env:ProgramData\Complia\SelfHeal\state.json" -ErrorAction SilentlyContinue
+$rD = Run-Setup
+Check 'D: install path' 'Setup passes and starts CompliaEndpoint from D:\Complia\Endpoint\bin' (($rD.Code -eq 0) -and ((Svc 'CompliaEndpoint').Status -eq 'Running')) ("exit=$($rD.Code) status=" + (Svc 'CompliaEndpoint').Status)
+
+# Update-swap on D: path
+$dStaged = Join-Path $ddir 'complia-endpoint-service.exe.staged'
+Set-Content 'C:\selfheal-test\running-version.txt' 'v1'
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v2.exe') $dStaged -Force
+$null = & (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $dexe $dStaged 2>&1 | Out-String
+$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep 2
+  $rv = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
+  if ($rv -eq 'v2' -and (Svc 'CompliaEndpoint').Status -eq 'Running') { break }
+}
+$rvD = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
+Check 'D: install path' 'Update-swap succeeds on D:\Complia\Endpoint\bin' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ($rvD -eq 'v2')) "ver=$rvD"
+
+Write-Host '===== UPDATE RESTART LOG ====='
+Get-Content "$env:ProgramData\Complia\update-restart.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
+Write-Host '===== SELFHEAL LOG ====='
+Get-Content "$env:ProgramData\Complia\selfheal.log" -ErrorAction SilentlyContinue | Select-Object -Last 50
+Write-Host '===== MATRIX ====='
+$results | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
+$fails = @($results | Where-Object { $_.Result -eq 'FAIL' }).Count
+Write-Host ("TOTAL CHECKS: " + $results.Count + "  FAILS: " + $fails)
+if ($fails -gt 0) { exit 1 }
+exit 0
