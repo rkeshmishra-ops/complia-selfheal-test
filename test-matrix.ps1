@@ -438,7 +438,6 @@ $sibPrev = $sibExe + '.prev'
 $sibPend = $sibExe + '.pending_verify'
 $sibStaged = $sibExe + '.staged'
 # Use powershell.exe copy as a real running process that holds an active Windows image lock on complia-endpoint-sampler.exe
-Copy-Item "$env:SystemRoot\System32\WindowsPowerShell
 Copy-Item (Join-Path $env:SystemRoot "System32/WindowsPowerShell/v1.0/powershell.exe") $sibExe -Force
 $sibOldHash = (Get-FileHash $sibExe -Algorithm SHA256).Hash.ToLower()
 Copy-Item (Join-Path $PSScriptRoot 'complia-254.exe') $sibPrev -Force
