@@ -27,7 +27,7 @@ try {
 }
 
 # 0b. Parse check under PS 5.1
-$perr = & $ps51 -NoProfile -Command "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('$setup', [ref]$null, [ref]$e); $e.Count"
+$perr = & $ps51 -NoProfile -Command ('$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile(''' + $setup + ''', [ref]$null, [ref]$e); $e.Count')
 Check 'powershell 5.1' 'Parses in Windows PowerShell 5.1 with 0 errors' ([int]$perr -eq 0) "errors=$perr"
 
 # Fake Hub returning last_heartbeat_at + server_time on /v1/policy
