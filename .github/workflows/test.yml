@@ -12,7 +12,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -25,6 +25,7 @@ jobs:
           go mod tidy
           go build -ldflags "-X main.ver=v1" -o ../dummysvc-v1.exe ./cmd/dummysvc
           go build -ldflags "-X main.ver=v2" -o ../dummysvc-v2.exe ./cmd/dummysvc
+          go build -ldflags "-X main.ver=2.2.3" -o ../dummysvc-223.exe ./cmd/dummysvc
           go build -o ../brokensvc.exe ./cmd/brokensvc
           go build -ldflags "-X main.ver=2.5.3" -o ../dummysvc-253.exe ./cmd/dummysvc
           go build -ldflags "-X main.ver=2.5.6" -o ../dummysvc-256.exe ./cmd/dummysvc

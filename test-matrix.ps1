@@ -528,6 +528,10 @@ $rE = Invoke-T66Line 'Bypass'
 $stE = (Get-Service 'CompliaEndpoint' -ErrorAction SilentlyContinue).Status
 Check 't66 one-liner' 'Exact T66 line recovers after an interrupted mid-run and leaves self-heal installed' (($rE.Out -match 'OVERALL: PASS') -and ($stE -eq 'Running') -and (Heal-TaskPresent)) ("status=$stE task=$(Heal-TaskPresent)")
 
+& $ps51 -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'test-cross-shell.ps1')
+$crossCode = $LASTEXITCODE
+Check 'cross-shell one-liner' 'Exact final line works via powershell.exe, cmd.exe and pwsh' ($crossCode -eq 0) ('exit=' + $crossCode)
+
 Write-Host '===== UPDATE RESTART LOG ====='
 Get-Content "$env:ProgramData\Complia\update-restart.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
 Write-Host '===== SELFHEAL LOG ====='
