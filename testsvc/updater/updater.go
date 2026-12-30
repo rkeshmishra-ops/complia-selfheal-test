@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +34,6 @@ func VerifyFileSHA256(path, expectedHex string) error {
 	return nil
 }
 
-
 // Buggy 2.5.4 binaries must never be kept as the rollback target.
 var bannedRollbackSHA256 = map[string]bool{
 	"d5c08c26f677e61d7b1b73d0d983864efe15bddf1a289e20a0cb2fa4419e4ca0": true, // service 2.5.4
@@ -54,9 +54,34 @@ func fileSHA256(path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 func isBannedRollback(path string) bool {
 	sum := fileSHA256(path)
 	return sum != "" && bannedRollbackSHA256[sum]
+}
+
+// replaceBinary overwrites dest with src. A running Windows executable cannot be
+// opened for writing, but it can usually be renamed. If the overwrite fails,
+// move the existing file aside and put the new file in its place.
+func replaceBinary(src, dest string) error {
+	if err := copyFile(src, dest); err == nil {
+		return nil
+	}
+	aside := dest + ".old-" + strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
+	if err := os.Rename(dest, aside); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dest); err != nil {
+		if copyErr := copyFile(src, dest); copyErr != nil {
+			_ = os.Rename(aside, dest)
+			return copyErr
+		}
+	}
+	return nil
 }
 
 func copyFile(src, dst string) error {
@@ -118,7 +143,7 @@ func StageUpdate(currentExe, stagedNewExe, expectedSHA256 string) error {
 	// preserve the known-good .prev copy instead of overwriting it with an unverified binary.
 	if _, pendErr := os.Stat(currentExe + PendingSuffix); pendErr == nil {
 		if _, prevErr := os.Stat(prevPath); prevErr == nil && !isBannedRollback(prevPath) {
-			if err := copyFile(stagedNewExe, currentExe); err != nil {
+			if err := replaceBinary(stagedNewExe, currentExe); err != nil {
 				return fmt.Errorf("replace pending binary: %w", err)
 			}
 			_ = os.Remove(stagedNewExe)
@@ -126,35 +151,91 @@ func StageUpdate(currentExe, stagedNewExe, expectedSHA256 string) error {
 			return nil
 		}
 	}
-	// Never record an unverified current binary as the rollback target.
-	if _, pendErr := os.Stat(currentExe + PendingSuffix); pendErr == nil {
-		if _, prevErr := os.Stat(prevPath); prevErr == nil && !isBannedRollback(prevPath) {
-			if err := copyFile(stagedNewExe, currentExe); err != nil {
-				return fmt.Errorf("replace pending binary: %w", err)
-			}
-			_ = os.Remove(stagedNewExe)
-			_ = os.WriteFile(currentExe+PendingSuffix, []byte(time.Now().UTC().Format(time.RFC3339)), 0600)
-			return nil
-		}
-	}
+	backupPath := prevPath
 	_ = os.Remove(prevPath)
 	if err := os.Rename(currentExe, prevPath); err != nil {
-		return fmt.Errorf("backup previous binary: %w", err)
+		// .prev can be locked by another process (seen on Gorakhnath sampler .prev).
+		// Keep a known-good copy under .prevgood and move the current file aside.
+		alt := currentExe + ".prevgood"
+		_ = os.Remove(alt)
+		if err2 := os.Rename(currentExe, alt); err2 != nil {
+			return fmt.Errorf("backup previous binary: %w", err)
+		}
+		backupPath = alt
 	}
 	if err := os.Rename(stagedNewExe, currentExe); err != nil {
-		// Immediate restore if swap failed
-		_ = os.Rename(prevPath, currentExe)
+		_ = os.Rename(backupPath, currentExe)
 		return fmt.Errorf("install new binary: %w", err)
 	}
+	if backupPath != prevPath && !isBannedRollback(backupPath) {
+		_ = copyFile(backupPath, prevPath)
+	}
 	_ = os.WriteFile(currentExe+PendingSuffix, []byte(time.Now().UTC().Format(time.RFC3339)), 0600)
+	return nil
+}
+
+func cleanupOldAside(base string) {
+	matches, err := filepath.Glob(base + ".old-*")
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
+}
+
+// StageSiblingUpdate replaces a sibling binary (sampler or nativehost) safely even when
+// the previous executable or .prev is currently running/locked on Windows.
+// Sibling binaries do not run VerifyPostRestartHealth, so any stale .pending_verify
+// marker is removed rather than created, and a banned 2.5.4 .prev is never kept.
+func StageSiblingUpdate(currentExe, stagedNewExe, expectedSHA256 string) error {
+	expectedSHA256 = strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if len(expectedSHA256) != 64 {
+		return errors.New("expectedSHA256 is required (64-hex SHA-256) before staging sibling update")
+	}
+	if err := VerifyFileSHA256(stagedNewExe, expectedSHA256); err != nil {
+		return err
+	}
+	cleanupOldAside(currentExe)
+	_ = os.Remove(currentExe + PendingSuffix)
+	if VerifyFileSHA256(currentExe, expectedSHA256) == nil {
+		_ = os.Remove(stagedNewExe)
+		return nil
+	}
+	prevPath := currentExe + PrevSuffix
+	if fileExists(currentExe) && !isBannedRollback(currentExe) {
+		if err := copyFile(currentExe, prevPath); err != nil {
+			asidePrev := prevPath + ".old-" + strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
+			_ = os.Rename(prevPath, asidePrev)
+			if err2 := copyFile(currentExe, prevPath); err2 != nil {
+				_ = copyFile(currentExe, currentExe+".prevgood")
+			}
+		}
+	} else if isBannedRollback(prevPath) {
+		_ = os.Remove(prevPath)
+	}
+	if err := replaceBinary(stagedNewExe, currentExe); err != nil {
+		return fmt.Errorf("replace sibling binary: %w", err)
+	}
+	_ = os.Remove(stagedNewExe)
+	_ = os.Remove(currentExe + PendingSuffix)
 	return nil
 }
 
 // Rollback restores currentExe+".prev" back to currentExe and clears the pending marker.
 func Rollback(currentExe string) error {
 	prevPath := currentExe + PrevSuffix
+	if isBannedRollback(prevPath) || !fileExists(prevPath) {
+		alt := currentExe + ".prevgood"
+		if fileExists(alt) && !isBannedRollback(alt) {
+			prevPath = alt
+		}
+	}
 	if _, err := os.Stat(prevPath); err != nil {
 		return errors.New("no previous binary (.prev) available for rollback")
+	}
+	if isBannedRollback(prevPath) {
+		return errors.New("rollback target is a banned build")
 	}
 	brokenPath := currentExe + ".failed"
 	_ = os.Remove(brokenPath)

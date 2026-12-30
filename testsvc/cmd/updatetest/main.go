@@ -25,7 +25,7 @@ func fileSha256(p string) (string, error) {
 
 func main() {
 	if len(os.Args) < 4 {
-		fmt.Fprintln(os.Stderr, "usage: updatetest <serviceName> <currentExe> <stagedNewExe>")
+		fmt.Fprintln(os.Stderr, "usage: updatetest <serviceName|--sibling> <currentExe> <stagedNewExe>")
 		os.Exit(2)
 	}
 	svcName, curExe, stagedExe := os.Args[1], os.Args[2], os.Args[3]
@@ -33,6 +33,14 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "hash staged:", err)
 		os.Exit(1)
+	}
+	if svcName == "--sibling" {
+		if err := updater.StageSiblingUpdate(curExe, stagedExe, sha); err != nil {
+			fmt.Fprintln(os.Stderr, "StageSiblingUpdate:", err)
+			os.Exit(1)
+		}
+		fmt.Println("SIBLING_UPDATED_OK")
+		return
 	}
 	if err := updater.StageUpdate(curExe, stagedExe, sha); err != nil {
 		fmt.Fprintln(os.Stderr, "StageUpdate:", err)

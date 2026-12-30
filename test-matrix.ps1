@@ -430,6 +430,34 @@ $badHash = 'd5c08c26f677e61d7b1b73d0d983864efe15bddf1a289e20a0cb2fa4419e4ca0'
 $goodHash = '2340238438ff7f29e21b3389f49fbcbec9cacb875d392d1c885d120dc12c85b3'
 Check 'rollback known-good' 'Banned 2.5.4 .prev is replaced by known-good 2.5.6 before the next update' (($prevHash -eq $goodHash) -and ($prevHash -ne $badHash)) ("prev=$prevHash")
 
+# 16b. Locked running sibling (sampler) + stale .pending_verify + banned 2.5.4 .prev
+$sibDir = Join-Path $env:TEMP 'complia-sib-lock-test'
+New-Item -ItemType Directory -Force -Path $sibDir | Out-Null
+$sibExe = Join-Path $sibDir 'complia-endpoint-sampler.exe'
+$sibPrev = $sibExe + '.prev'
+$sibPend = $sibExe + '.pending_verify'
+$sibStaged = $sibExe + '.staged'
+# Use powershell.exe copy as a real running process that holds an active Windows image lock on complia-endpoint-sampler.exe
+Copy-Item "$env:SystemRoot\System32\WindowsPowerShell1.0\powershell.exe" $sibExe -Force
+$sibOldHash = (Get-FileHash $sibExe -Algorithm SHA256).Hash.ToLower()
+Copy-Item (Join-Path $PSScriptRoot 'complia-254.exe') $sibPrev -Force
+Set-Content $sibPend '2026-12-30T09:00:00Z'
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v2.exe') $sibStaged -Force
+$sibNewHash = (Get-FileHash $sibStaged -Algorithm SHA256).Hash.ToLower()
+$sibProc = Start-Process -FilePath $sibExe -ArgumentList '-NoProfile -Command "Start-Sleep 45"' -PassThru -WindowStyle Hidden
+Start-Sleep 2
+$sibOut = & (Join-Path $PSScriptRoot 'updatetest.exe') '--sibling' $sibExe $sibStaged 2>&1 | Out-String
+$sibExit = $LASTEXITCODE
+Write-Host "locked-sibling stage (exit=$sibExit): $sibOut"
+$sibCurHash = (Get-FileHash $sibExe -Algorithm SHA256).Hash.ToLower()
+$sibPrevHash = if (Test-Path $sibPrev) { (Get-FileHash $sibPrev -Algorithm SHA256).Hash.ToLower() } else { '' }
+$sibPendExists = Test-Path $sibPend
+Stop-Process -Id $sibProc.Id -Force -ErrorAction SilentlyContinue
+Start-Sleep 1
+Remove-Item $sibDir -Recurse -Force -ErrorAction SilentlyContinue
+Check 'locked sibling update' 'Running/locked sampler binary replaced without manual help' (($sibExit -eq 0) -and ($sibCurHash -eq $sibNewHash)) ("exit=$sibExit cur=$sibCurHash want=$sibNewHash")
+Check 'locked sibling update' 'Stale sibling .pending_verify cleared and banned 2.5.4 .prev replaced with known-good' ((-not $sibPendExists) -and ($sibPrevHash -eq $sibOldHash) -and ($sibPrevHash -ne $badHash)) ("pend=$sibPendExists prev=$sibPrevHash")
+
 # 17. Exact T66 one-liner scenarios
 $one = (Get-Content (Join-Path $PSScriptRoot 't66-oneliner.txt') -Raw).Trim()
 $ps51one = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
