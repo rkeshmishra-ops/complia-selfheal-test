@@ -359,6 +359,11 @@ Write-Host "2.5.6 swap target: $cexe"
 function RunningVer { if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' } }
 Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
 Start-Sleep 2
+# Point the service at this binary (earlier cases may have moved it to D:\Complia\Endpoint\bin).
+Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+& sc.exe config CompliaEndpoint binPath= ('"' + $cexe + '"') | Out-Null
+$cdir = Split-Path -Parent $cexe
 Copy-Item (Join-Path $PSScriptRoot 'dummysvc-253.exe') $cexe -Force
 Remove-Item ($cexe + '.prev'), ($cexe + '.pending_verify') -Force -ErrorAction SilentlyContinue
 Set-Content 'C:\selfheal-test\running-version.txt' 'none'
@@ -374,9 +379,10 @@ while ((Get-Date) -lt $deadline) {
   Start-Sleep 2
   if ((RunningVer) -eq '2.5.6' -and (Svc 'CompliaEndpoint').Status -eq 'Running') { break }
 }
+$curIs256 = ((Get-FileHash $cexe).Hash -eq (Get-FileHash (Join-Path $PSScriptRoot 'dummysvc-256.exe')).Hash)
 $prevIs253 = $false
 if (Test-Path ($cexe + '.prev')) { $prevIs253 = ((Get-FileHash ($cexe + '.prev')).Hash -eq (Get-FileHash (Join-Path $PSScriptRoot 'dummysvc-253.exe')).Hash) }
-Check 'update-swap 2.5.6 (healthy)' 'Service swapped 2.5.3 -> 2.5.6, stayed Running, .prev kept 2.5.3' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ((RunningVer) -eq '2.5.6') -and $prevIs253) ("ver=" + (RunningVer) + " prevIs253=$prevIs253 status=" + (Svc 'CompliaEndpoint').Status)
+Check 'update-swap 2.5.6 (healthy)' 'Service swapped 2.5.3 -> 2.5.6, stayed Running, .prev kept 2.5.3' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and $curIs256 -and $prevIs253) ("curIs256=$curIs256 prevIs253=$prevIs253 marker=" + (RunningVer) + " status=" + (Svc 'CompliaEndpoint').Status)
 Check 'update-swap 2.5.6 (healthy)' 'Mesh Agent untouched during 2.5.6 update (same PID)' ($meshPid256 -eq (SvcPid 'Mesh Agent')) ("meshPid $meshPid256 -> " + (SvcPid 'Mesh Agent'))
 Remove-Item ($cexe + '.pending_verify') -Force -ErrorAction SilentlyContinue
 
@@ -390,10 +396,11 @@ while ((Get-Date) -lt $deadline) {
   Start-Sleep 3
   if ((RunningVer) -eq '2.5.6' -and (Svc 'CompliaEndpoint').Status -eq 'Running' -and (-not (Test-Path ($cexe + '.pending_verify')))) { break }
 }
-Check 'update-swap 2.5.6 (broken -> rollback)' 'Broken update auto-rolled back to .prev (2.5.6) and Running' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ((RunningVer) -eq '2.5.6') -and (-not (Test-Path ($cexe + '.pending_verify')))) ("ver=" + (RunningVer) + " status=" + (Svc 'CompliaEndpoint').Status)
+$rbIs256 = ((Get-FileHash $cexe).Hash -eq (Get-FileHash (Join-Path $PSScriptRoot 'dummysvc-256.exe')).Hash)
+Check 'update-swap 2.5.6 (broken -> rollback)' 'Broken update auto-rolled back to .prev (2.5.6) and Running' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and $rbIs256 -and (-not (Test-Path ($cexe + '.pending_verify')))) ("rbIs256=$rbIs256 marker=" + (RunningVer) + " status=" + (Svc 'CompliaEndpoint').Status)
 Check 'update-swap 2.5.6 (broken -> rollback)' 'Mesh Agent untouched during 2.5.6 rollback (same PID)' ($meshPid256b -eq (SvcPid 'Mesh Agent')) ("meshPid $meshPid256b -> " + (SvcPid 'Mesh Agent'))
 
-# 15. Banner reaches a standard user and the Default profile (agent 2.5.6 banner code, commit 412d4a7)
+# 15. Banner reaches a standard user and the Default profile (agent 2.5.6 banner code, commit c483431)
 $bannerExe = Join-Path $PSScriptRoot 'banner\banner.test.exe'
 $env:COMPLIA_BANNER_ALLUSERS_CI = '1'
 $bOut = & $bannerExe '-test.v' '-test.run' '^TestBannerReachesStandardUserAndDefaultProfile$' 2>&1 | Out-String
