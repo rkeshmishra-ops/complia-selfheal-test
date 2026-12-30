@@ -350,6 +350,62 @@ try {
   if ($origSelfhealApi) { $env:COMPLIA_SELFHEAL_API = $origSelfhealApi }
 }
 
+
+# 14. Agent 2.5.6 updater swap and rollback (real Go updater from the 2.5.6 source tree)
+# The service may now run from D:\Complia\Endpoint\bin (Gorakhnath layout), so target the registered binary.
+$svcPath256 = ((Get-CimInstance Win32_Service -Filter "Name='CompliaEndpoint'").PathName -replace '^"([^"]+).*$','$1')
+if ($svcPath256 -and (Test-Path $svcPath256)) { $cdir = Split-Path -Parent $svcPath256; $cexe = $svcPath256 }
+Write-Host "2.5.6 swap target: $cexe"
+function RunningVer { if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' } }
+Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-253.exe') $cexe -Force
+Remove-Item ($cexe + '.prev'), ($cexe + '.pending_verify') -Force -ErrorAction SilentlyContinue
+Set-Content 'C:\selfheal-test\running-version.txt' 'none'
+Start-Service 'CompliaEndpoint'
+Start-Sleep 4
+$meshPid256 = SvcPid 'Mesh Agent'
+$staged256 = Join-Path $cdir 'complia-endpoint-service.exe.staged'
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-256.exe') $staged256 -Force
+$o256 = \ (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $staged256 2>\1 | Out-String
+Write-Host "Update 2.5.6 trigger: $o256"
+$deadline = (Get-Date).AddSeconds(45)
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep 2
+  if ((RunningVer) -eq '2.5.6' -and (Svc 'CompliaEndpoint').Status -eq 'Running') { break }
+}
+$prevIs253 = $false
+if (Test-Path ($cexe + '.prev')) { $prevIs253 = ((Get-FileHash ($cexe + '.prev')).Hash -eq (Get-FileHash (Join-Path $PSScriptRoot 'dummysvc-253.exe')).Hash) }
+Check 'update-swap 2.5.6 (healthy)' 'Service swapped 2.5.3 -> 2.5.6, stayed Running, .prev kept 2.5.3' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ((RunningVer) -eq '2.5.6') -and $prevIs253) ("ver=" + (RunningVer) + " prevIs253=$prevIs253 status=" + (Svc 'CompliaEndpoint').Status)
+Check 'update-swap 2.5.6 (healthy)' 'Mesh Agent untouched during 2.5.6 update (same PID)' ($meshPid256 -eq (SvcPid 'Mesh Agent')) ("meshPid $meshPid256 -> " + (SvcPid 'Mesh Agent'))
+Remove-Item ($cexe + '.pending_verify') -Force -ErrorAction SilentlyContinue
+
+$meshPid256b = SvcPid 'Mesh Agent'
+Set-Content 'C:\selfheal-test\running-version.txt' 'none'
+Copy-Item (Join-Path $PSScriptRoot 'brokensvc.exe') $staged256 -Force
+$oBad256 = \ (Join-Path $PSScriptRoot 'updatetest.exe') 'CompliaEndpoint' $cexe $staged256 2>\1 | Out-String
+Write-Host "Update broken-after-2.5.6 trigger: $oBad256"
+$deadline = (Get-Date).AddSeconds(75)
+while ((Get-Date) -lt $deadline) {
+  Start-Sleep 3
+  if ((RunningVer) -eq '2.5.6' -and (Svc 'CompliaEndpoint').Status -eq 'Running' -and (-not (Test-Path ($cexe + '.pending_verify')))) { break }
+}
+Check 'update-swap 2.5.6 (broken -> rollback)' 'Broken update auto-rolled back to .prev (2.5.6) and Running' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ((RunningVer) -eq '2.5.6') -and (-not (Test-Path ($cexe + '.pending_verify')))) ("ver=" + (RunningVer) + " status=" + (Svc 'CompliaEndpoint').Status)
+Check 'update-swap 2.5.6 (broken -> rollback)' 'Mesh Agent untouched during 2.5.6 rollback (same PID)' ($meshPid256b -eq (SvcPid 'Mesh Agent')) ("meshPid $meshPid256b -> " + (SvcPid 'Mesh Agent'))
+
+# 15. Banner reaches a standard user and the Default profile (agent 2.5.6 banner code, commit 412d4a7)
+$bannerExe = Join-Path $PSScriptRoot 'banner\banner.test.exe'
+$env:COMPLIA_BANNER_ALLUSERS_CI = '1'
+$bOut = \ $bannerExe '-test.v' '-test.run' '^TestBannerReachesStandardUserAndDefaultProfile$' 2>\1 | Out-String
+$bCode = $LASTEXITCODE
+Remove-Item Env:COMPLIA_BANNER_ALLUSERS_CI -ErrorAction SilentlyContinue
+Write-Host $bOut
+$bPass = ($bCode -eq 0) -and ($bOut -match '--- PASS: TestBannerReachesStandardUserAndDefaultProfile') -and ($bOut -notmatch '--- SKIP')
+Check 'banner all users' 'TestBannerReachesStandardUserAndDefaultProfile passes (standard user + Default profile, Picture mode)' $bPass ("exit=$bCode")
+$stdLeft = [bool](Get-LocalUser -Name 'CompliaBannerStd' -ErrorAction SilentlyContinue)
+Check 'banner all users' 'Temporary standard test user removed afterwards' (-not $stdLeft) "left=$stdLeft"
+if ($stdLeft) { net user CompliaBannerStd /delete | Out-Null }
+
 Write-Host '===== UPDATE RESTART LOG ====='
 Get-Content "$env:ProgramData\Complia\update-restart.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
 Write-Host '===== SELFHEAL LOG ====='
