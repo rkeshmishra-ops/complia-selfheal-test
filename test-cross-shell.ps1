@@ -50,6 +50,16 @@ function Run-Pasted([string]$shell, [string]$mode, [string]$file) {
     }
   }
 
+  if ($null -ne $inputText) {
+    # Redirect from a BOM-free file. .NET Framework writes a BOM when it opens
+    # Process.StandardInput, which a real console paste would never contain.
+    $inputFile = Join-Path $env:TEMP 'complia-cross-stdin.txt'
+    [IO.File]::WriteAllBytes($inputFile, [Text.Encoding]::ASCII.GetBytes($inputText))
+    $innerCommand = '"' + $psi.FileName + '" ' + $psi.Arguments + ' < "' + $inputFile + '"'
+    $psi.FileName = $cmd
+    $psi.Arguments = '/d /s /c "' + $innerCommand + '"'
+    $inputText = $null
+  }
   $p = New-Object System.Diagnostics.Process
   $p.StartInfo = $psi
   [void]$p.Start()
