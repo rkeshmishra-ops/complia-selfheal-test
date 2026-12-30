@@ -442,6 +442,8 @@ function Heal-TaskPresent {
 }
 
 $rA = Invoke-T66Line 'Restricted'
+Write-Host ('RESTRICTED OUTPUT: ' + $rA.Out)
+Write-Host ('RESTRICTED OUTPUT: ' + $rA.Out)
 Check 't66 one-liner' 'Exact T66 line runs under ExecutionPolicy Restricted' (($rA.Out -match 'OVERALL: PASS') -and (Heal-TaskPresent)) ("exit=$($rA.Code) task=$(Heal-TaskPresent)")
 
 Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
