@@ -434,8 +434,15 @@ Check 'rollback known-good' 'Banned 2.5.4 .prev is replaced by known-good 2.5.6 
 $one = (Get-Content (Join-Path $PSScriptRoot 't66-oneliner.txt') -Raw).Trim()
 $ps51one = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 function Invoke-T66Line([string]$policy) {
-  $out = & $ps51one -NoProfile -ExecutionPolicy $policy -Command $one 2>&1 | Out-String
-  return @{ Out = $out; Code = $LASTEXITCODE }
+  $stdout = Join-Path $env:TEMP ('t66-out-' + $policy + '.txt')
+  $stderr = Join-Path $env:TEMP ('t66-err-' + $policy + '.txt')
+  Remove-Item $stdout, $stderr -Force -ErrorAction SilentlyContinue
+  $arg = '-NoProfile -ExecutionPolicy ' + $policy + ' -Command ' + $one
+  $proc = Start-Process -FilePath $ps51one -ArgumentList $arg -Wait -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+  $out = ''
+  if (Test-Path $stdout) { $out += Get-Content $stdout -Raw }
+  if (Test-Path $stderr) { $out += Get-Content $stderr -Raw }
+  return @{ Out = $out; Code = $proc.ExitCode }
 }
 function Heal-TaskPresent {
   return [bool](Get-ScheduledTask -TaskName 'Complia Self-Heal' -ErrorAction SilentlyContinue)
