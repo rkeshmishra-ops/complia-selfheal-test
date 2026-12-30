@@ -13,7 +13,7 @@ Write-Host ("OS: " + (Get-CimInstance Win32_OperatingSystem).Caption + " " + (Ge
 Write-Host ("PS: " + (& $ps51 -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))
 
 # 0. Verify live hash-pinned download from complia-desktop worker
-$expectedHash = '68e6b5ac7e53be31f178802240a60564cba51cbb5fcad5c2a7320188bcdc87da'.ToUpperInvariant()
+$expectedHash = 'b518b442deae09051e1275d9459dda36bf5da5f5f9c9167e539633a58d84c4fb'.ToUpperInvariant()
 $liveUrl = 'https://complia-desktop.rkeshmishra.workers.dev/v1/scripts/selfheal.ps1'
 $setup = Join-Path $work 'Complia-SelfHeal.ps1'
 try {
@@ -281,6 +281,74 @@ while ((Get-Date) -lt $deadline) {
 }
 $rvD = if (Test-Path 'C:\selfheal-test\running-version.txt') { (Get-Content 'C:\selfheal-test\running-version.txt' -Raw).Trim() } else { '' }
 Check 'D: install path' 'Update-swap succeeds on D:\Complia\Endpoint\bin' (((Svc 'CompliaEndpoint').Status -eq 'Running') -and ($rvD -eq 'v2')) "ver=$rvD"
+
+
+# 13. ExecutionPolicy Restricted and AllSigned (exact T66 one-liner execution via -ExecutionPolicy Bypass)
+$epSha = 'B518B442DEAE09051E1275D9459DDA36BF5DA5F5F9C9167E539633A58D84C4FB'
+foreach ($epMode in @('Restricted', 'AllSigned')) {
+  $epTmp = Join-Path $env:TEMP ("Complia-SelfHeal-" + $epMode + ".ps1")
+  Remove-Item $epTmp -Force -ErrorAction SilentlyContinue
+  $epCmd = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " +
+    "Invoke-WebRequest -UseBasicParsing 'https://complia-desktop.rkeshmishra.workers.dev/v1/scripts/selfheal.ps1' -OutFile '$epTmp' -TimeoutSec 20; " +
+    "if ((Get-FileHash '$epTmp' -Algorithm SHA256).Hash -ne '$epSha') { throw 'Hash mismatch' }; " +
+    "& '$ps51' -NoProfile -ExecutionPolicy Bypass -File '$epTmp' -NoTask"
+  $epOut = & $ps51 -NoProfile -ExecutionPolicy $epMode -Command $epCmd 2>&1 | Out-String
+  $epCode = $LASTEXITCODE
+  Check ("exec-policy " + $epMode) ("One-liner runs Self-Heal 1.2.0 under " + $epMode + " via -ExecutionPolicy Bypass") (($epCode -eq 0) -and ($epOut -match 'OVERALL: PASS')) ("exit=$epCode")
+}
+
+# 14. DNS failure for primary host simulated with hosts-file blackhole (Self-Heal 1.2.0 DoH + Agent 2.5.5 DoH + one-liner DoH)
+$hostsPath = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+$hostsBackup = Get-Content -LiteralPath $hostsPath -Raw
+$origSelfhealApi = $env:COMPLIA_SELFHEAL_API
+try {
+  $blackhole = "`r`n0.0.0.0 complia-desktop.rkeshmishra.workers.dev`r`n0.0.0.0 agent.complia.services`r`n"
+  Add-Content -LiteralPath $hostsPath -Value $blackhole -Encoding Ascii
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+  Remove-Item Env:COMPLIA_SELFHEAL_API -ErrorAction SilentlyContinue
+
+  # 14a. Confirm system DNS/HTTP to primary host actually fails under blackhole
+  $sysBlocked = $false
+  try {
+    Invoke-WebRequest -UseBasicParsing 'https://complia-desktop.rkeshmishra.workers.dev/health' -TimeoutSec 5 -ErrorAction Stop | Out-Null
+  } catch { $sysBlocked = $true }
+  Check 'dns-blackhole' 'System HTTP to primary host fails under hosts-file blackhole' $sysBlocked
+
+  # 14b. Self-Heal 1.2.0 Hub check succeeds via DoH fallback
+  $bhOut = & $ps51 -NoProfile -ExecutionPolicy Bypass -File $setup -NoTask 2>&1 | Out-String
+  $bhCode = $LASTEXITCODE
+  Check 'dns-blackhole' 'Self-Heal 1.2.0 reaches Hub via DoH under hosts-file blackhole' (($bhCode -eq 0) -and ($bhOut -match 'via doh:') -and ($bhOut -match 'OVERALL: PASS')) ("exit=$bhCode")
+
+  # 14c. Agent 2.5.5 Go DoH transport reaches /health under hosts-file blackhole
+  $goDohOut = & (Join-Path $PSScriptRoot 'dohtest.exe') 'https://complia-desktop.rkeshmishra.workers.dev/health' 2>&1 | Out-String
+  $goDohCode = $LASTEXITCODE
+  Check 'dns-blackhole' 'Agent 2.5.5 Go DoH transport reaches Hub under hosts-file blackhole' (($goDohCode -eq 0) -and ($goDohOut -match 'OK status=200')) ($goDohOut.Trim())
+
+  # 14d. One-liner raw-IP DoH + HTTP/1.0 download passes SHA-256 verification under hosts-file blackhole
+  $dohFile = Join-Path $env:TEMP 'Complia-SelfHeal-DoH.ps1'
+  Remove-Item $dohFile -Force -ErrorAction SilentlyContinue
+  $dohDlOk = $false; $dohGot = ''
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $ip = ((Invoke-RestMethod 'https://1.1.1.1/dns-query?name=complia-desktop.rkeshmishra.workers.dev&type=A' -Headers @{Accept='application/dns-json'}).Answer | Where-Object type -eq 1 | Select-Object -First 1).data
+    $t = New-Object Net.Sockets.TcpClient($ip,443)
+    $s = New-Object Net.Security.SslStream($t.GetStream(),$false)
+    $s.AuthenticateAsClient('complia-desktop.rkeshmishra.workers.dev')
+    $b = [Text.Encoding]::ASCII.GetBytes("GET /v1/scripts/selfheal.ps1 HTTP/1.0`r`nHost: complia-desktop.rkeshmishra.workers.dev`r`nConnection: close`r`n`r`n")
+    $s.Write($b,0,$b.Length)
+    $ms = New-Object IO.MemoryStream
+    $s.CopyTo($ms); $s.Dispose(); $t.Close()
+    $r = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+    [IO.File]::WriteAllText($dohFile, $r.Substring($r.IndexOf("`r`n`r`n")+4), (New-Object Text.UTF8Encoding($false)))
+    $dohGot = (Get-FileHash $dohFile -Algorithm SHA256).Hash.ToUpperInvariant()
+    $dohDlOk = ($dohGot -eq $epSha)
+  } catch { $dohGot = $_.Exception.Message }
+  Check 'dns-blackhole' 'One-liner DoH fallback downloads Self-Heal 1.2.0 with matching SHA-256' $dohDlOk ("got=$dohGot")
+} finally {
+  Set-Content -LiteralPath $hostsPath -Value $hostsBackup -NoNewline -Encoding Ascii
+  Clear-DnsClientCache -ErrorAction SilentlyContinue
+  if ($origSelfhealApi) { $env:COMPLIA_SELFHEAL_API = $origSelfhealApi }
+}
 
 Write-Host '===== UPDATE RESTART LOG ====='
 Get-Content "$env:ProgramData\Complia\update-restart.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
