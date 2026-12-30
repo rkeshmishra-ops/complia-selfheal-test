@@ -448,6 +448,13 @@ function Heal-TaskPresent {
   return [bool](Get-ScheduledTask -TaskName 'Complia Self-Heal' -ErrorAction SilentlyContinue)
 }
 
+# Restore a runnable dummy service before the one-liner scenarios. The known-good case stages the real agent binary, which is not a Windows service host.
+Stop-Service 'CompliaEndpoint' -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
+$svcRestore = ((Get-CimInstance Win32_Service -Filter "Name='CompliaEndpoint'").PathName -replace '^"([^"]+).*$','$1')
+Copy-Item (Join-Path $PSScriptRoot 'dummysvc-v1.exe') $svcRestore -Force
+Start-Service 'CompliaEndpoint' -ErrorAction SilentlyContinue
+Start-Sleep 2
 $rA = Invoke-T66Line 'Restricted'
 Write-Host ('RESTRICTED OUTPUT: ' + $rA.Out)
 Write-Host ('RESTRICTED OUTPUT: ' + $rA.Out)
