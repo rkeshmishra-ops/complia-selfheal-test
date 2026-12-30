@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"testsvc/doh"
+	"complia-selfheal-test/doh"
 )
 
 func main() {
